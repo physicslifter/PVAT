@@ -26,7 +26,34 @@ class GaussianPeak:
         self.fit()
 
     def fit(self):
-        fit_params, _ = curve_fit(gaussian, self.x, self.y)
+        x = np.asarray(self.x, dtype=float)
+        y = np.asarray(self.y, dtype=float)
+        valid = np.isfinite(x) & np.isfinite(y)
+        xf, yf = x[valid], y[valid]
+        if len(xf) < 5 or np.ptp(xf) <= 0 or np.ptp(yf) <= 0:
+            raise ValueError("No usable peak in this lineout.")
+        span = np.ptp(xf)
+        dx = np.min(np.diff(np.unique(xf)))
+        def acceptable(p):
+            return (np.all(np.isfinite(p)) and p[0] > 0 and
+                    xf.min() <= p[1] <= xf.max() and dx/2 <= abs(p[2]) <= span)
+        # Keep the original fit when it yields a physically plausible peak.
+        try:
+            fit_params, _ = curve_fit(gaussian, xf, yf)
+        except (RuntimeError, ValueError):
+            fit_params = None
+        if fit_params is None or not acceptable(fit_params):
+            baseline = np.percentile(yf, 10)
+            amp = yf.max() - baseline
+            center = xf[np.argmax(yf)]
+            above = xf[yf >= baseline + amp/2]
+            sigma = np.clip(np.ptp(above)/2.355 if len(above)>1 else span/20, dx, span/2)
+            fit_params, _ = curve_fit(gaussian, xf, yf,
+                p0=[amp, center, sigma, baseline],
+                bounds=([0, xf.min(), dx/2, -np.inf],
+                        [np.inf, xf.max(), span, np.inf]), maxfev=10000)
+            if not acceptable(fit_params):
+                raise ValueError("Peak fit is not physically plausible; use Manual Chop.")
         self.amp, self.mean, self.std_dev, self.background = fit_params
         self.fit_y = gaussian(self.x, self.amp, self.mean, self.std_dev, self.background)
 
@@ -129,7 +156,7 @@ class VISARImage:
         if type(time) != type(None):
             self.time = time
         else:
-            self.time = np.linspace(0, self.sweep_speed, self.data.shape[1]+1)
+            self.time = np.linspace(0, self.sweep_speed, self.data.shape[1])
         #time resolution assuming 
         self.time_resolution = self.time[1] - self.time[0]
         self.time_aligned = True
@@ -139,7 +166,7 @@ class VISARImage:
             self.space = np.arange(self.data.shape[0])
             print(self.data.shape)
         else:
-            self.space = np.linspace(0, self.slit_size, self.data.shape[0]+1)
+            self.space = np.linspace(0, self.slit_size, self.data.shape[0])
         self.space_aligned = True
         self.space_per_pixel = self.space[1] - self.space[0]
 
@@ -286,9 +313,20 @@ class VISARImage:
         #Get any data before the correction
         if negative == True:
             correction.get_inverse()
-        initial_chunk = self.take_chunk(min_val = max(correction.maxes), max_val = max(self.space))
-        #get any data after the correction
-        final_chunk = self.take_chunk(min_val = min(self.space), max_val = min(correction.mins))
+        # Partition the spatial rows once using shared physical boundaries.
+        # Independent int conversions of adjacent intervals can drop or duplicate a row.
+        # Use half-open bins [lower, upper); preserve every original spatial row.
+        if np.all(np.asarray(correction.time_shift) == 0):
+            return
+        upper = np.asarray(correction.maxes, dtype=float)[::-1]
+        if not np.all(np.diff(upper) > 0):
+            raise ValueError("Beam correction boundaries must be descending.")
+        edges = np.r_[float(np.min(correction.mins)), upper]
+        if not np.all(np.diff(edges) > 0):
+            raise ValueError("Beam correction boundaries are invalid.")
+        boundaries = np.searchsorted(self.space, edges, side="left")
+        initial_chunk = self.data[boundaries[-1]:, :]
+        final_chunk = self.data[:boundaries[0], :]
         chunks = []
         max_pos_shift_ns = max(correction.time_shift)
         min_neg_shift_ns = min(correction.time_shift)
@@ -300,9 +338,8 @@ class VISARImage:
         #start chunks w/ initial chunk
         chunks.append(final_chunk)
         #get bounding boxes for the chunks so that no data is skipped
-        for max_val, min_val, time_shift in zip(correction.maxes[::-1], correction.mins[::-1], correction.time_shift[::-1]):
-            #print(min_val, max_val)
-            chunk = self.take_chunk(min_val = min_val, max_val = max_val)
+        for j, time_shift in enumerate(correction.time_shift[::-1]):
+            chunk = self.data[boundaries[j]:boundaries[j+1], :]
             
             #shift the chunk accordingly
             shift_val = int(time_shift/self.time_resolution)
@@ -335,7 +372,10 @@ class VISARImage:
             pass
             #print(chunk)
         #Put chunks back together to get new data
-        self.data = np.vstack(chunks)
+        corrected = np.vstack(chunks)
+        if corrected.shape[0] != len(self.space):
+            raise ValueError("Beam correction changed the spatial row count.")
+        self.data = corrected
         #self.space_aligned = False
         #self.align_space()
         #get new time axis
@@ -477,6 +517,10 @@ class RefImage:
         ybounds: tuple containing (min, max) of the y values for the beam
         num_slices: the number of slices to chop the beam into
         """
+        self.beam_chopped = False
+        self.has_correction = False
+        if num_slices < 2 or ybounds[1] <= ybounds[0]:
+            raise ValueError("Select a nonempty beam region and at least two chops.")
         self.slices = []
         self.fit_centers = []
         self.fits = []
@@ -490,7 +534,10 @@ class RefImage:
             slice_min = loc - slice_width
             slice_max = loc
             slice_data = self.img.take_lineout(slice_min, slice_max)
-            self.img.fit_lineout()
+            try:
+                self.img.fit_lineout()
+            except (RuntimeError, ValueError) as exc:
+                raise ValueError(f"Chop {slice+1}/{num_slices} ({slice_min:.1f}–{slice_max:.1f} um): {exc}") from exc
             fit = self.img.fit
             self.fits.append(fit.fit_y)
             center = fit.mean
@@ -510,7 +557,7 @@ class RefImage:
     def save_chop_as_correction(self):
         self.correction = ImageCorrection()
         if self.beam_chopped == False: #if beam hasn't been chopped, save a zero time shift correction
-            self.correction.create(space = self.img.space, time_shift = np.zeros(self.img.space))
+            self.correction.create(space = self.img.space, time_shift = np.zeros_like(self.img.space))
         else: #if beam has been chopped, save the most recent correction
             self.correction.create(space = self.locs, time_shift = -np.array(self.time_shifts))
         if type(self.folder) != type(None):
@@ -539,9 +586,9 @@ class RefImage:
             ax2.vlines(center, slice.min(), slice.max())
 
         #put the changing location on the plot
-        if self.has_correction == False:
-            self.save_chop_as_correction()
-        self.correction.plot(ax3)
+        preview = ImageCorrection()
+        preview.create(space=self.locs, time_shift=-np.asarray(self.time_shifts))
+        preview.plot(ax3)
 
         ax1.set_title(f"{self.fname.split('/')[-1]}\nChopped VISAR Data")
         ax2.set_title("Peak lineouts")
