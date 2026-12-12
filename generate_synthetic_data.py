@@ -15,8 +15,14 @@ from numpy import nan
 
 show = 0
 
-if not os.path.exists("SyntheticData"):
-    os.mkdir("SyntheticData")
+# Load the data directory selected during setup
+pvat_dir = os.path.dirname(os.path.abspath(__file__))
+
+with open(os.path.join(pvat_dir, "data_dir.txt"), "r") as f:
+    data_dir = f.read().strip()
+
+synthetic_dir = os.path.join(data_dir, "SyntheticData")
+os.makedirs(synthetic_dir, exist_ok=True)
 
 # Shared parameters
 shared_params = {
@@ -36,19 +42,19 @@ shared_params = {
 dataset_types = [
     {
         "Name": "SyntheticBeam",
-        "Filepath": "SyntheticData/20nsBeamReference.tif",
+        "Filepath": os.path.join(synthetic_dir, "20nsBeamReference.tif"),
         "Type": "BeamRef",
         "Ref": nan,
     },
     {
         "Name": "SyntheticShotRef",
-        "Filepath": "SyntheticData/20nsShotReference.tif",
+        "Filepath": os.path.join(synthetic_dir, "20nsShotReference.tif"),
         "Type": "ShotRef",
         "Ref": nan,
     },
     {
         "Name": "SyntheticShot",
-        "Filepath": "SyntheticData/20nsShot.tif",
+        "Filepath": os.path.join(synthetic_dir, "20nsShot.tif"),
         "Type": "Shot",
         "Ref": "SyntheticShotRef"
     },
@@ -60,9 +66,9 @@ for entry in dataset_types:
     rows.append(row)
 
 df = pd.DataFrame(rows)
-df.to_csv("SyntheticData/synthetic_info.csv", index=False)
+df.to_csv(os.path.join(synthetic_dir, "synthetic_info.csv"), index=False)
 
-#Generating Beam Reference, Shot Reference, and Shot Data
+# Generating Beam Reference, Shot Reference, and Shot Data
 images = []
 
 for _, row in df.iterrows():
