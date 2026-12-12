@@ -14,6 +14,9 @@ from scipy.signal import savgol_filter
 from scipy.ndimage import map_coordinates
 import shutil
 import os
+import json
+import hashlib
+import tempfile
 
 plt.style.use(["fast"]) #fast plotting
 
@@ -26,43 +29,30 @@ def launch_beamref_plot(fname, folder, sweep_speed, slit_size):
     aligner.set_lineout_save_name(os.path.join(folder, "lineouts.csv"))
     aligner.set_correction_save_name(os.path.join(folder, "correction.csv"))
     aligner.show_plot()
+    return aligner
 
-def get_beamref_params(beamref_folder, real_data_csv):
-    info_path = os.path.join(beamref_folder, "info.csv")
-    fname, sweep_speed, slit_size = None, None, None
+def get_beamref_params(beamref_folder, real_data_csv=None):
+    # The per-version metadata already identifies the original TIFF.
+    for name in ("info.xlsx", "info.csv"):
+        path = os.path.join(beamref_folder, name)
+        if not os.path.isfile(path):
+            continue
+        table = pd.read_excel(path) if name.endswith(".xlsx") else pd.read_csv(path)
+        if table.empty:
+            continue
+        table.columns = table.columns.str.strip().str.lower()
+        row = table.iloc[0]
+        fname = row.get("filepath", row.get("fpath", row.get("fname", "")))
+        if not isinstance(fname, str) or not os.path.isfile(fname):
+            continue
+        sweep = row.get("sweep_speed", row.get("sweep_time"))
+        slit = row.get("slit_size")
+        if pd.isna(sweep) or pd.isna(slit):
+            continue
+        return fname, float(sweep), float(slit)
+    raise ValueError("BeamRef metadata is missing its TIFF path or calibration parameters. "
+                     "Create a new reference using the main GUI.")
 
-    if os.path.exists(info_path):
-        info = pd.read_csv(info_path)
-        if "Filepath" in info.columns:
-            fname = info.at[0, "Filepath"]
-        elif "filepath" in info.columns:
-            fname = info.at[0, "filepath"]
-        sweep_speed = info.at[0, "sweep_speed"] if "sweep_speed" in info.columns else None
-        slit_size = info.at[0, "slit_size"] if "slit_size" in info.columns else None
-
-    if not fname or pd.isna(fname):
-        tif_files = [f for f in os.listdir(beamref_folder) if f.lower().endswith(".tif")]
-        if tif_files:
-            fname = os.path.join(beamref_folder, tif_files[0])
-        else:
-            raise Exception("No .tif file found in BeamRef folder.")
-
-    df = pd.read_csv(real_data_csv, dtype=str)
-    row = df[df['filepath'] == fname]
-    if row.empty:
-        base = os.path.basename(fname)
-        row = df[df['filename'].astype(str).apply(lambda x: os.path.basename(str(x)) == base)]
-    if not row.empty:
-        sweep_speed = row.iloc[0].get('sweep_speed', sweep_speed)
-        slit_size = row.iloc[0].get('slit_size', slit_size)
-
-    if not sweep_speed or pd.isna(sweep_speed):
-        sweep_speed = 20
-    if not slit_size or pd.isna(slit_size):
-        slit_size = 500
-
-    return fname, float(sweep_speed), float(slit_size)
-    
 def igor_like_phase(img, xmin, xmax, ymin, ymax, angle_deg, fmin, fmax, use_hann=True, vpf=1.0):
     angle = np.deg2rad(angle_deg)
     ny = ymax - ymin + 1
@@ -241,16 +231,18 @@ class ManualBeamAlignment:
         #update the tracker
         #self.shot_tracker_ax.fill_between(x = [0, 1], y1 = [self.chop_slider.val, self.chop_slider.val], y2 = [self.chop_slider.val + 1, self.chop_slider.val + 1], zorder = 10)
         #self.shot_tracker_ax.text(0.5, self.chop_slider.val + 0.5, va = "center", ha = "center")
-        self.tracker_fills[self.chop_slider.val].set_facecolor("lime")
+        self.tracker_fills[int(self.chop_slider.val)].set_facecolor("lime")
         self.fig.canvas.draw_idle()
 
     def click_save(self, val):
         test_pass = True
-        for key in self.locs.keys():
-            if np.isnan(key) == True:
+        for value in self.locs.values():
+            if not np.isfinite(value):
                 test_pass = False
         print(self.locs, test_pass)
-        return_val = np.nan
+        if not test_pass:
+            calibration_message(self, "Mark every chop center before saving.")
+            return
         if test_pass == True:
             correction = ImageCorrection()
             vals = [self.locs[beam_loc] for beam_loc in self.beam_locs]
@@ -260,7 +252,10 @@ class ManualBeamAlignment:
             self.beam_locs = [i for i in self.beam_locs]
             correction.create(space = self.beam_locs[::-1], time_shift = vals[::-1])
             print(self.beam_locs[::-1], vals[::-1])
-            correction.save(fname = f"{self.ref_image.folder}/correction.csv")
+            self.ref_image.correction = correction
+            self.ref_image.has_correction = True
+            self.ref_image.manual_correction_ready = True
+            calibration_message(self, "Manual centers accepted. Return to BeamRef and Apply Correction.")
 
     def set_sliders(self):
         self.colormap_slider.on_changed(self.update_colormap_slider)
@@ -282,13 +277,100 @@ class ManualBeamAlignment:
         self.visar_ax.set_ylim(self.beam_min, self.beam_max)
         plt.show()
 
+
+def _file_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _reference_signature(beam, shot_ref=None):
+    paths = [os.path.join(beam, name) for name in ("correction.csv", "lineouts.csv")]
+    if shot_ref:
+        paths.extend(os.path.join(shot_ref, name) for name in ("info.csv", "time.csv"))
+    return [_file_digest(path) for path in paths]
+
+
+def _check_saved_references(folder, beam, shot_ref=None):
+    info = pd.read_csv(os.path.join(folder, "info.csv")).iloc[0]
+    stored = info.get("reference_signature", "")
+    if isinstance(stored, str) and stored:
+        if json.loads(stored) != _reference_signature(beam, shot_ref):
+            raise ValueError("Reference calibration changed. Reapply corrections and save calibration.")
+    if shot_ref:
+        _check_saved_references(shot_ref, beam)
+
+
+def _restore_calibrated_image(aligner, kind):
+    """Reconstruct from the raw image and saved calibration, never apply twice."""
+    import copy
+    folder = aligner.ref.folder if kind == "beam" else aligner.folder
+    time_file = "lineouts.csv" if kind == "beam" else "time.csv"
+    if not os.path.isfile(os.path.join(folder, time_file)):
+        return
+    img = aligner.ref.img if kind == "beam" else aligner.img
+    try:
+        candidate = copy.deepcopy(img)
+        beam = folder if kind == "beam" else aligner.beam_ref
+        shot_ref = aligner.shot_ref if kind == "shot" else None
+        if kind != "beam":
+            _check_saved_references(folder, beam, shot_ref)
+        correction = ImageCorrection(os.path.join(beam, "correction.csv"))
+        candidate.apply_correction(correction)
+        angle = 0.0
+        if kind == "shotref":
+            info = pd.read_csv(os.path.join(folder, "info.csv")).iloc[0]
+            angle = float(info["shear"])
+            steps = info.get("shear_steps", "")
+            angles = json.loads(steps) if isinstance(steps, str) and steps else [angle]
+            for step in angles:
+                candidate.shear_data(float(step))
+        elif kind == "shot":
+            angle = float(pd.read_csv(os.path.join(shot_ref, "info.csv")).iloc[0]["shear"])
+            candidate.shear_data(angle)
+        time = pd.read_csv(os.path.join(folder, time_file))["time"].to_numpy(dtype=float)
+        if len(time) != candidate.data.shape[1] or not np.all(np.isfinite(time)) or not np.all(np.diff(time)>0):
+            raise ValueError("Saved time axis does not match reconstructed image.")
+        candidate.align_time(time)
+        if kind == "beam":
+            aligner.ref.img = candidate
+            aligner.ref.correction = correction
+            aligner.ref.has_correction = aligner.has_correction = aligner.correction_applied = True
+        else:
+            aligner.img = candidate
+            aligner.beam_calibration_applied = True
+            aligner._applied_beam_signature = _file_digest(os.path.join(beam, "correction.csv"))
+            if kind == "shot":
+                aligner.shot_shear_applied = True
+                aligner._applied_shotref_signature = _file_digest(os.path.join(shot_ref, "info.csv"))
+            else:
+                aligner.sheared_angle = angle
+                aligner._shear_steps = list(angles)
+        aligner._restored_calibration = True
+    except Exception as exc:
+        aligner._restore_warning = f"Cannot restore calibration: {exc}"
+        print(aligner._restore_warning)
+
+
+def _saved_reference_signature(aligner, shot=False):
+    if getattr(aligner, "_applied_beam_signature", None) != _file_digest(os.path.join(aligner.beam_ref, "correction.csv")):
+        raise ValueError("Beam correction changed since it was applied. Reopen and recalibrate.")
+    if shot:
+        if getattr(aligner, "_applied_shotref_signature", None) != _file_digest(os.path.join(aligner.shot_ref, "info.csv")):
+            raise ValueError("ShotRef changed since shear was applied. Reopen and recalibrate.")
+        _check_saved_references(aligner.shot_ref, aligner.beam_ref)
+    return json.dumps(_reference_signature(aligner.beam_ref, aligner.shot_ref if shot else None))
+
+
 class BeamAligner:
     """
     Interactive plot for aligning the beam
     """
     def __init__(self, ref_img:RefImage):
         self.ref = ref_img
-        self.name = f"{ref_img.fname.split('/')[-1].lower().replace('.tif', '')}"
+        self.name = os.path.splitext(os.path.basename(ref_img.fname))[0]
         self.showing_visar = False
         self.showing_lineouts = False
         self.has_lineout_bounds = False
@@ -330,17 +412,17 @@ class BeamAligner:
         #add sliders to the plot
         self.beam_lineout_slider = RangeSlider(self.lineout_slider_ax, "Beam Lineout", self.ref.img.space.min(), self.ref.img.space.max(), valinit = [beam_slider_min, beam_slider_max])
         self.colormap_slider = RangeSlider(self.colormap_slider_ax, "Heatmap Threshold", self.ref.img.data.min(), self.ref.img.data.max())
-        self.chopper_slider = Slider(self.chopper_slider_ax, "Num Chops", 1, 100, valinit = 10, valstep = 1)
+        self.chopper_slider = Slider(self.chopper_slider_ax, "Num Chops", 2, 100, valinit = 10, valstep = 1)
         self.fiducial_lineout_slider = RangeSlider(self.fiducual_lineout_slider_ax, "Fiducial\nLineout", self.ref.img.space.min(), self.ref.img.space.max(), valinit = [fiducial_slider_min, fiducial_slider_max])
         self.time_shift_slider = Slider(self.time_shift_slider_ax, "Start Time", self.ref.img.time.min(), self.ref.img.time.max(), valinit = 0)
 
         #Adding buttons for performing functions
-        self.get_chop_ax = self.fig.add_axes([0.67, 0.2, 0.1, 0.06])
-        self.apply_correction_ax = self.fig.add_axes([0.67, 0.06, 0.1,0.06])
-        self.take_lineout_ax = self.fig.add_axes([0.8, 0.2, 0.1,0.06])
-        self.save_time_calibration_ax = self.fig.add_axes([0.8, 0.13, 0.1,0.06])
-        self.center_time_ax = self.fig.add_axes([0.8, 0.06, 0.1,0.06])
-        self.manual_chop_ax = self.fig.add_axes([0.67, 0.13, 0.1, 0.06])
+        self.get_chop_ax = self.fig.add_axes([0.67, 0.205, 0.14, 0.055])
+        self.apply_correction_ax = self.fig.add_axes([0.67, 0.14, 0.14, 0.055])
+        self.take_lineout_ax = self.fig.add_axes([0.67, 0.075, 0.14, 0.055])
+        self.save_time_calibration_ax = self.fig.add_axes([0.83, 0.075, 0.14, 0.055])
+        self.center_time_ax = self.fig.add_axes([0.83, 0.14, 0.14, 0.055])
+        self.manual_chop_ax = self.fig.add_axes([0.83, 0.205, 0.14, 0.055])
 
         self.get_chop_button = Button(self.get_chop_ax, "Auto Chop")
         self.apply_correction_button = Button(self.apply_correction_ax, "Apply\nCorrection")
@@ -350,9 +432,9 @@ class BeamAligner:
         self.manual_chop_button = Button(self.manual_chop_ax, "Manual Chop")
         
         #Saving progress
-        self.save_progress_ax = self.fig.add_axes([0.85, 0.01, 0.13, 0.05])
-        self.save_progress_button = Button(self.save_progress_ax, "Save Progress")
-        self.save_progress_button.on_clicked(lambda event: self.save_progress())
+        self.save_progress_ax = self.fig.add_axes([0.67, 0.01, 0.30, 0.05])
+        self.save_progress_button = Button(self.save_progress_ax, "Save & Exit")
+        self.save_progress_button.on_clicked(lambda event: self.save_and_exit())
 
     def plot_visar(self):
         self.ref.img.show_data(ax = self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
@@ -402,7 +484,11 @@ class BeamAligner:
     def get_half_max(self, time, lineout):
         #gets the half max of a beam profile
         lineout = lineout
-        peak = GaussianPeak(x = time, y = np.nan_to_num(lineout, nan = 0))
+        try:
+            peak = GaussianPeak(x = time, y = np.nan_to_num(lineout, nan = 0))
+        except (RuntimeError, ValueError):
+            calibration_message(self, "Beam peak fit unavailable; inspect bounds or use Manual Chop.")
+            return 0.5
         print(peak.background/lineout.max(), peak.amp/lineout.max(), peak.mean/lineout.max(), peak.std_dev/lineout.max())
         scaled_background = peak.background/lineout.max()
         loc = scaled_background + 0.5*(1 - scaled_background)
@@ -439,9 +525,20 @@ class BeamAligner:
         self.take_lineouts()
 
     def click_get_chop(self, val):
-        self.ref.chop_beam(ybounds = (self.beam_lineout_slider.val[0], self.beam_lineout_slider.val[1]), num_slices = int(self.chopper_slider.val))
-        self.ref.plot_chop(minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
-        self.has_correction = True
+        if getattr(self, "correction_applied", False):
+            calibration_message(self, "Correction already applied. Open a new version to recalibrate.")
+            return
+        self.manual_chop = False
+        self.has_correction = False
+        self._chop_failed = False
+        try:
+            self.ref.chop_beam(ybounds=self.beam_lineout_slider.val, num_slices=int(self.chopper_slider.val))
+            self.ref.plot_chop(minmax=self.colormap_slider.val)
+            self.has_correction = True
+            calibration_message(self, "Auto Chop complete. Inspect the fits, then Apply Correction.")
+        except (RuntimeError, ValueError) as exc:
+            self._chop_failed = True
+            calibration_message(self, f"Auto Chop failed: {exc}. Adjust beam bounds/chops or use Manual Chop.")
 
     def click_zero_time(self, val):
         self.take_lineouts()
@@ -464,62 +561,77 @@ class BeamAligner:
         self.timing_save_name = fname
 
     def click_apply_correction(self, val):
-        #look to see if the correction has been savewd
-        print("checking ...")
-        if os.path.exists(f"{self.ref.folder}/correction.csv"):
-            self.has_correction = True
-        #Save the correction
-        print(self.has_correction, self.manual_chop)
-        if self.has_correction == True:
-            if self.manual_chop == False:
-                self.ref.save_chop_as_correction() #saves most recent chop as the correction
-        
-                #Apply the correction to the data
-                self.ref.img.apply_correction(self.ref.correction)
-                print("Auto chopped applied")
+        if getattr(self, "correction_applied", False):
+            calibration_message(self, "Beam correction already applied to this image.")
+            return
+        try:
+            path = os.path.join(self.ref.folder, "correction.csv")
+            if self.manual_chop:
+                if not getattr(self.ref, "manual_correction_ready", False):
+                    raise ValueError("Complete and save every Manual Chop center first.")
+                correction = self.ref.correction
+            elif self.ref.beam_chopped and not getattr(self, "_chop_failed", False):
+                correction = ImageCorrection()
+                correction.create(space=self.ref.locs, time_shift=-np.asarray(self.ref.time_shifts))
+            elif not getattr(self, "_chop_failed", False) and os.path.isfile(path):
+                correction = ImageCorrection(path)
             else:
-                print("applying manual correction")
-                try:
-                    correction = ImageCorrection(f"{self.ref.folder}/correction.csv")
-                    #saved_correction = pd.read_csv(f"{self.ref.folder}/correction.csv")
-                    #correction = ImageCorrection()
-                    #correction.create(space = saved_correction.space, time_shift = -saved_correction.time_shift)
-                    self.ref.img.apply_correction(correction)
-                    print("Manual correction found")
-                except:
-                    print("Correction not found")
-            
-            self.ref.img.show_data(self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
-
-            #update slider values
+                raise ValueError("Complete a successful Auto Chop or Manual Chop first.")
+            if not np.all(np.isfinite(correction.time_shift)):
+                raise ValueError("Correction contains invalid time shifts.")
+            self.ref.img.apply_correction(correction)
+            # Existing lineouts from an incomplete draft predate this correction.
+            # Keep a backup, but do not let them mark the new calibration complete.
+            lineouts_path = os.path.join(self.ref.folder, "lineouts.csv")
+            if os.path.isfile(lineouts_path):
+                os.replace(lineouts_path, os.path.join(self.ref.folder, "lineouts.before_correction.csv"))
+            correction.save(path)
+            self.ref.correction = correction
+            self.ref.has_correction = self.has_correction = self.correction_applied = True
+            self.ref.img.show_data(self.img_ax, minmax=self.colormap_slider.val)
             self.time_shift_slider.valmin = self.ref.img.time.min()
             self.time_shift_slider.valmax = self.ref.img.time.max()
-
-            self.fig.canvas.draw_idle()
+            calibration_message(self, "Correction applied and saved. Center Time, Take Lineout, then Save Time Calibration.")
+        except (RuntimeError, ValueError, OSError) as exc:
+            calibration_message(self, f"Beam correction not applied: {exc}")
 
     def click_manual_chop(self, val):
-        """
-        Lets user perform a manual chop by hand
-        This is useful if the program has trouble fitting the peaks
-        """
+        if getattr(self, "correction_applied", False):
+            calibration_message(self, "Correction already applied. Open a new version to recalibrate.")
+            return
+        count = int(self.chopper_slider.val)
+        lo, hi = self.beam_lineout_slider.val
+        if count < 2 or hi <= lo:
+            calibration_message(self, "Select a beam region and at least two chops.")
+            return
         self.manual_chop = True
-        manual_aligner = ManualBeamAlignment(ref_image = self.ref, beam_min = self.beam_lineout_slider.val[0], beam_max = self.beam_lineout_slider.val[1], num_chops = self.chopper_slider.val)
-        self.ref.beam_chopped = True
-        manual_aligner.show_plot()
+        self.ref.manual_correction_ready = False
+        self.manual_aligner = ManualBeamAlignment(self.ref, lo, hi, count)
+        self.manual_aligner.show_plot()
 
     def get_lineout_save_name(self):
         self.timing_save_name = f"{self.ref.folder}/lineouts.csv"
 
     def click_save_time_cal(self, val):
+        if not getattr(self, "correction_applied", False):
+            calibration_message(self, "Apply a successful beam correction before saving lineouts.")
+            return
+        self.take_lineouts()
         self.get_lineout_save_name()
-        self.has_correction = True
         print(self.timing_save_name)
         if self.timing_save_name != None:
             fiducial_lineout = self.fiducial_lineout.get_ydata()
             beam_lineout = self.beam_lineout.get_ydata()
             time = self.fiducial_lineout.get_xdata()
+            if len(time) != len(self.ref.img.time) or not np.allclose(time, self.ref.img.time):
+                calibration_message(self, "Take Lineout after applying correction and centering time.")
+                return
+            if not all(np.all(np.isfinite(a)) for a in (time, beam_lineout, fiducial_lineout)):
+                calibration_message(self, "Invalid lineouts. Check beam and fiducial bounds.")
+                return
             df = pd.DataFrame({"time": time, "beam": beam_lineout, "fiducial": fiducial_lineout})
             df.to_csv(self.timing_save_name)
+            self.save_progress()
         else:
             pass
 
@@ -569,6 +681,14 @@ class BeamAligner:
         progress_path = os.path.join(self.ref.folder, "progress.csv")
         df.to_csv(progress_path, index=False)
 
+    def save_and_exit(self):
+        self.save_progress()
+        callback = getattr(self, "return_to_group", None)
+        if callback:
+            callback()
+        else:
+            plt.close(self.fig)
+
     def load_progress(self):
         progress_path = os.path.join(self.ref.folder, "progress.csv")
         if os.path.exists(progress_path):
@@ -587,6 +707,7 @@ class BeamAligner:
         info.to_csv(f"{self.ref.folder}/info.csv")
 
     def show_plot(self):
+        _restore_calibrated_image(self, "beam")
         self.initialize_plot()
         if self.showing_visar == False:
             self.plot_visar()
@@ -597,8 +718,26 @@ class BeamAligner:
         self.set_sliders()
         self.set_buttons()
         self.load_progress()
-        plt.show()
+        if getattr(self, "_restored_calibration", False):
+            saved = pd.read_csv(os.path.join(self.ref.folder, "lineouts.csv"))
+            self.fiducial_lineout.set_data(saved.time, saved.fiducial)
+            self.beam_lineout.set_data(saved.time, saved.beam)
+        if getattr(self, "_restore_warning", ""):
+            calibration_message(self, self._restore_warning)
         self.save_info()
+        plt.show()
+
+
+def calibration_message(aligner, message):
+    """Show actionable calibration feedback in the plot and the terminal."""
+    print(message)
+    if not hasattr(aligner, 'fig'):
+        return
+    if not hasattr(aligner, '_calibration_message'):
+        aligner._calibration_message = aligner.fig.text(
+            .5, .98, '', ha='center', va='top', fontsize=10, wrap=True)
+    aligner._calibration_message.set_text(message)
+    aligner.fig.canvas.draw_idle()
 
 
 class ShotRefAligner:
@@ -607,7 +746,7 @@ class ShotRefAligner:
     """
     def __init__(self, img:VISARImage):
         self.img = img
-        self.name = f"{img.fname.split('/')[-1].lower().replace('.tif', '')}"
+        self.name = os.path.splitext(os.path.basename(img.fname))[0]
         self.showing_visar = False
         self.showing_lineout = False
         self.beam_ref = ""
@@ -629,7 +768,7 @@ class ShotRefAligner:
 
         #Label timing sections
         self.fig.text(0.75, 0.59, "Shearing", size = "large", weight = "bold")
-        self.fig.text(0.75, 0.25, "Timing", size = "large", weight = "bold")
+        self.fig.text(0.75, 0.27, "Timing", size = "large", weight = "bold")
         self.fig.text(0.75, 0.87, "Beam\nReference", size = "large", weight = "bold")
 
         #create room for buttons
@@ -656,25 +795,22 @@ class ShotRefAligner:
         self.fiducial_slider = RangeSlider(self.fiducial_slider_ax, "Fiducial Bounds", valmin = self.img.space.min(), valmax = self.img.space.max())
 
         #timing buttons
-        self.save_time_calibration_ax = self.fig.add_axes([0.72, 0.05, 0.14 ,0.07])
-        self.center_time_ax = self.fig.add_axes([0.72, 0.15, 0.14,0.07])
+        self.save_time_calibration_ax = self.fig.add_axes([0.72, 0.10, 0.19, 0.065])
+        self.center_time_ax = self.fig.add_axes([0.72, 0.18, 0.19, 0.065])
         self.save_time_calibration_button = Button(self.save_time_calibration_ax, "Save Time\nCalibration")
         self.center_time_button = Button(self.center_time_ax, "Center Time")
 
         #Beam Calibration Buttons
-        self.beam_calibration_button_ax = self.fig.add_axes([0.72, 0.64, 0.14, 0.07])
-        self.beam_calibration_lineout_button_ax = self.fig.add_axes([0.72, 0.73, 0.14, 0.07])
+        self.beam_calibration_button_ax = self.fig.add_axes([0.72, 0.73, 0.14, 0.07])
+        self.beam_calibration_lineout_button_ax = self.fig.add_axes([0.72, 0.64, 0.14, 0.07])
         self.beam_calibration_button = Button(self.beam_calibration_button_ax, "Apply Beam\nCalibration")
         self.beam_calibration_lineout_button = Button(self.beam_calibration_lineout_button_ax, "Get Ref\nLineout")
         
-        #Edit Beamref Button
-        self.edit_beamref_ax = self.fig.add_axes([0.82, 0.82, 0.14, 0.07])
-        self.edit_beamref_button = Button(self.edit_beamref_ax, "Edit BeamRef")
         
         #Save Progress
-        self.save_progress_ax = self.fig.add_axes([0.85, 0.01, 0.13, 0.05])
-        self.save_progress_button = Button(self.save_progress_ax, "Save Progress")
-        self.save_progress_button.on_clicked(lambda event: self.save_progress())
+        self.save_progress_ax = self.fig.add_axes([0.72, 0.025, 0.19, 0.055])
+        self.save_progress_button = Button(self.save_progress_ax, "Save & Exit")
+        self.save_progress_button.on_clicked(lambda event: self.save_and_exit())
 
     def plot_initial_lineouts(self):
         """
@@ -734,11 +870,14 @@ class ShotRefAligner:
 
     def click_get_ref_lineout(self, val):
         if self.has_ref_lineout == False: #do nothing if we already have the lineout
+            if not self.beam_ref:
+                calibration_message(self, getattr(self, "reference_status", "Save BeamRef in this group, then reopen this draft."))
+                return
             if self.beam_ref != "": #If a beam ref has been passed in
                 ref_data_path = os.path.join(self.beam_ref, "lineouts.csv")
                 ref_data_path = os.path.abspath(ref_data_path)
                 if not os.path.exists(ref_data_path):
-                    print(f"Reference lineouts file not found: {ref_data_path}")
+                    calibration_message(self, "BeamRef lineouts not saved. Open BeamRef in the group and save time calibration.")
                     return  # Or show a GUI message
                 ref_data = pd.read_csv(ref_data_path)
             self.lineout_ax.plot(ref_data.time, ref_data.beam, label = "Reference Beam")
@@ -748,13 +887,16 @@ class ShotRefAligner:
             self.fig.canvas.draw_idle()
 
     def click_apply_beam_calibration(self, val):
+        if self.beam_calibration_applied:
+            print("Beam calibration already applied to this image.")
+            return
         correction_path = os.path.join(self.beam_ref, "correction.csv")
         if not self.beam_ref or not os.path.exists(self.beam_ref):
-            print(f"[ERROR] BeamRef folder is not set or does not exist: {self.beam_ref}")
+            calibration_message(self, getattr(self, "reference_status", "Save a compatible BeamRef, then reopen this draft."))
             return
         correction_path = os.path.abspath(correction_path)
         if not os.path.exists(correction_path):
-            print(f"Correction file not found: {correction_path}")
+            calibration_message(self, "BeamRef correction not saved. Open BeamRef in the group and save calibration.")
             return
         try:
             calibration = ImageCorrection(correction_path)
@@ -765,6 +907,8 @@ class ShotRefAligner:
         self.img.show_data(self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
         self.fig.canvas.draw_idle()
         self.beam_calibration_applied = True
+        self._applied_beam_signature = _file_digest(correction_path)
+        calibration_message(self, "Beam calibration applied.")
 
     def click_add_shear(self, val):
         """
@@ -775,7 +919,11 @@ class ShotRefAligner:
         self.fig.canvas.draw_idle()
 
     def click_shear(self, val):
+        if not self.beam_calibration_applied:
+            calibration_message(self, "Apply Beam Calibration before shearing.")
+            return
         if self.has_shear_line == True:
+            self._shear_steps = getattr(self, "_shear_steps", []) + [-float(self.shear_slider.val)]
             self.img.shear_data(angle = -self.shear_slider.val)
             self.img.show_data(self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
             self.sheared_angle += -self.shear_slider.val
@@ -800,21 +948,42 @@ class ShotRefAligner:
         self.fiducial_lineout.set_ydata(fiducial_lineout/fiducial_lineout.max())
         self.img_ax.set_xlim(self.img.time.min(), self.img.time.max())
         self.img_ax.set_ylim(self.img.space.min(), self.img.space.max())
+        self.time_shift_slider.set_val(0)
         self.fig.canvas.draw_idle()
 
     def click_save_time_calibration(self, val):
+        if not self.beam_calibration_applied:
+            calibration_message(self, "Apply Beam Calibration before saving ShotRef.")
+            return
+        try:
+            signature = _saved_reference_signature(self, shot=False)
+        except (OSError, ValueError) as exc:
+            calibration_message(self, str(exc))
+            return False
         fiducial_lineout = self.img.take_lineout(self.fiducial_slider.val[0], self.fiducial_slider.val[1])
         fiducial_lineout = fiducial_lineout - np.median(fiducial_lineout)
-        fiducial_lineout = fiducial_lineout/fiducial_lineout.max()
+        peak = fiducial_lineout.max()
+        if not np.isfinite(peak) or peak <= 0:
+            calibration_message(self, "Invalid fiducial lineout. Check fiducial bounds before saving.")
+            return False
+        fiducial_lineout = fiducial_lineout/peak
+        if not np.all(np.isfinite(fiducial_lineout)):
+            calibration_message(self, "Invalid fiducial lineout. Check fiducial bounds before saving.")
+            return False
         df = pd.DataFrame({"time":self.img.time, "fiducial": fiducial_lineout})
         df.to_csv(f"{self.folder}/time.csv")
         info = pd.DataFrame(
             {"beam_ref":[self.beam_ref], 
             "shear": [self.sheared_angle],
+             "shear_steps": [json.dumps(getattr(self, "_shear_steps", []))],
+             "reference_signature": [signature],
             "fname": [self.img.fname]
             }
             )
         info.to_csv(f"{self.folder}/info.csv", index=False)
+        self.save_progress()
+        calibration_message(self, "Calibration saved: time.csv and info.csv.")
+        return True
 
     def set_sliders(self):
         self.colormap_slider.on_changed(self.update_colormap_slider)
@@ -829,7 +998,6 @@ class ShotRefAligner:
         self.beam_calibration_button.on_clicked(self.click_apply_beam_calibration)
         self.center_time_button.on_clicked(self.click_center_time)
         self.save_time_calibration_button.on_clicked(self.click_save_time_calibration)
-        self.edit_beamref_button.on_clicked(self.click_edit_beamref)
 
     def get_state_dict(self):
         return {
@@ -848,19 +1016,29 @@ class ShotRefAligner:
             self.time_shift_slider.set_val(float(state["time_shift_slider"]))
             self.fiducial_slider.set_val([float(state["fiducial_slider_min"]), float(state["fiducial_slider_max"])])
             self.shear_slider.set_val(float(state["shear_slider"]))
-            if "beam_ref" in state:
-                self.beam_ref = state["beam_ref"]
+            # GUI instance metadata pins the reference. An old progress CSV
+            # must not replace it (or undo a newly associated draft reference).
+            if "beam_ref" in state and not os.path.isfile(os.path.join(self.folder, "info.xlsx")):
+                saved_ref = state["beam_ref"]
+                if isinstance(saved_ref, str) and os.path.isdir(saved_ref):
+                    self.beam_ref = saved_ref
         except Exception as e:
             print(f"Error loading progress: {e}")
 
-    def click_edit_beamref(self, event):
-        self.open_beamref_interactive_plot()
 
     def save_progress(self):
         state = self.get_state_dict()
         df = pd.DataFrame([state])
         progress_path = os.path.join(self.folder, "progress.csv")
         df.to_csv(progress_path, index=False)
+
+    def save_and_exit(self):
+        self.save_progress()
+        callback = getattr(self, "return_to_group", None)
+        if callback:
+            callback()
+        else:
+            plt.close(self.fig)
 
     def load_progress(self):
         progress_path = os.path.join(self.folder, "progress.csv")
@@ -870,6 +1048,7 @@ class ShotRefAligner:
                 self.set_state_from_dict(df.iloc[0].to_dict())
 
     def show_plot(self):
+        _restore_calibrated_image(self, "shotref")
         self.initialize_plot()
         if self.showing_visar == False:
             self.plot_visar()
@@ -877,41 +1056,24 @@ class ShotRefAligner:
             self.plot_initial_lineouts()
         self.set_sliders()
         self.set_buttons()
+        self.load_progress()
+        if getattr(self, "_restored_calibration", False):
+            self.click_get_ref_lineout(None)
+            self.img_ax.set_xlim(self.img.time.min(), self.img.time.max())
+            self.img_ax.set_ylim(self.img.space.min(), self.img.space.max())
+        if getattr(self, "_restore_warning", ""):
+            calibration_message(self, self._restore_warning)
+        elif not getattr(self, "_restored_calibration", False) and getattr(self, "reference_status", ""):
+            calibration_message(self, self.reference_status)
         plt.show()
     
-    def open_beamref_interactive_plot(self):
-        info_path = os.path.join(self.folder, "info.csv")
-        if not os.path.exists(info_path):
-            print("No info file found.")
-            return
-    
-        info_df = pd.read_csv(info_path)
-        if 'beam_ref_path' not in info_df.columns:
-            print("No 'beam_ref_path' column found in info.xlsx. Please associate a BeamRef with this analysis.")
-            return
-        current_beamref = info_df.at[0, 'beam_ref_path']
-        if not os.path.exists(current_beamref):
-            print(f"BeamRef folder {current_beamref} does not exist.")
-            return
-    
-        real_data_csv = "data/real_info.csv" #adjust later...
-        try:
-            fname, sweep_speed, slit_size = get_beamref_params(current_beamref, real_data_csv)
-        except Exception as e:
-            print(f"Error getting BeamRef parameters: {e}")
-            return
-        print("Launching BeamAligner interactive plot process...")
-
-        launch_beamref_plot(fname, current_beamref, sweep_speed, slit_size)
-
-
 class ShotAligner:
     """
     Class for aligning a shot ref
     """
     def __init__(self, img:VISARImage, go_to_analysis_callback=None):
         self.img = img
-        self.name = f"{img.fname.split('/')[-1].lower().replace('.tif', '')}"
+        self.name = os.path.splitext(os.path.basename(img.fname))[0]
         self.showing_visar = False
         self.showing_lineout = False
         self.beam_ref = ""
@@ -957,9 +1119,9 @@ class ShotAligner:
         self.fiducial_slider = RangeSlider(self.fiducial_slider_ax, "Fiducial Bounds", valmin = self.img.space.min(), valmax = self.img.space.max())
 
         #timing buttons
-        self.save_time_calibration_ax = self.fig.add_axes([0.82, 0.01, 0.14 ,0.07])
+        self.save_time_calibration_ax = self.fig.add_axes([0.81, 0.145, 0.17, 0.05])
         self.center_time_ax = self.fig.add_axes([0.82, 0.44, 0.14,0.07])
-        self.save_time_calibration_button = Button(self.save_time_calibration_ax, "Save", color = "salmon")
+        self.save_time_calibration_button = Button(self.save_time_calibration_ax, "Save Calibration", color = "salmon")
         self.center_time_button = Button(self.center_time_ax, "Center Time")
 
         #Beam Calibration Buttons
@@ -969,17 +1131,21 @@ class ShotAligner:
         self.beam_calibration_lineout_button = Button(self.beam_calibration_lineout_button_ax, "Get Ref\nLineout")
 
         #breakout time slider & button
-        self.breakout_time_button_ax = self.fig.add_axes([0.79, 0.09, 0.2, 0.03])
+        self.breakout_time_button_ax = self.fig.add_axes([0.81, 0.205, 0.17, 0.04])
         self.breakout_time_button = Button(self.breakout_time_button_ax, "Mark Breakout Time")
-        self.breakout_time_slider_ax = self.fig.add_axes([0.85, 0.15, 0.03, 0.23])
+        self.breakout_time_button.on_clicked(self.click_mark_breakout)
+        self.breakout_time_slider_ax = self.fig.add_axes([0.85, 0.28, 0.03, 0.12])
         self.breakout_time_slider = Slider(self.breakout_time_slider_ax, "$t_{breakout}$", valmin = self.img.time.min(), valmax = self.img.time.max(), valinit = self.img.time.min(), orientation = "vertical")
-        self.breakout_uncertainty_ax = self.fig.add_axes([0.91, 0.15, 0.03, 0.23])
+        self.breakout_uncertainty_ax = self.fig.add_axes([0.91, 0.28, 0.03, 0.12])
         self.breakout_uncertainty_slider = Slider(self.breakout_uncertainty_ax, "$\sigma$", valmin = 0, valmax = 2, valinit = 0, orientation = "vertical")
 
         # Add "Go to Analysis" Button
-        self.go_to_analysis_ax = self.fig.add_axes([0.85, 0.07, 0.13, 0.05])
+        self.go_to_analysis_ax = self.fig.add_axes([0.81, 0.02, 0.17, 0.05])
         self.go_to_analysis_button = Button(self.go_to_analysis_ax, "Go to Analysis", color="lightgreen")
         self.go_to_analysis_button.on_clicked(self.click_go_to_analysis)
+        self.save_progress_ax = self.fig.add_axes([0.81, 0.085, 0.17, 0.05])
+        self.save_progress_button = Button(self.save_progress_ax, "Save & Exit")
+        self.save_progress_button.on_clicked(lambda event: self.save_and_exit())
 
     def plot_initial_lineouts(self):
         """
@@ -1043,20 +1209,29 @@ class ShotAligner:
         """
         Updates the breakout time plots
         """
-        self.breakout[0].set_xdata(self.breakout_time_slider.val)
+        self.breakout[0].set_xdata([self.breakout_time_slider.val]*2)
         self.breakout_uncertainty.remove()
         self.breakout_uncertainty = self.img_ax.fill_betweenx(self.img.space, self.breakout_time_slider.val - self.breakout_uncertainty_slider.val, self.breakout_time_slider.val + self.breakout_uncertainty_slider.val, color = "lime", alpha = 0.5)
 
     def update_breakout_sliders(self, val):
         self.update_breakout_time()
+        self.fig.canvas.draw_idle()
+
+    def click_mark_breakout(self, event):
+        self.update_breakout_time()
+        self.fig.canvas.draw_idle()
+        calibration_message(self, "Breakout marker set. Save Calibration to record time and uncertainty.")
 
     def click_get_ref_lineout(self, val):
         if self.has_ref_lineout == False: #do nothing if we already have the lineout
+            if not self.beam_ref:
+                calibration_message(self, getattr(self, "reference_status", "Save BeamRef in this group, then reopen this draft."))
+                return
             if self.beam_ref != "": #If a beam ref has been passed in
                 ref_data_path = os.path.join(self.beam_ref, "lineouts.csv")
                 ref_data_path = os.path.abspath(ref_data_path)
                 if not os.path.exists(ref_data_path):
-                    print(f"Reference lineouts file not found: {ref_data_path}")
+                    calibration_message(self, "BeamRef lineouts not saved. Open BeamRef in the group and save time calibration.")
                     return  # Or show a GUI message
                 ref_data = pd.read_csv(ref_data_path)
             self.lineout_ax.plot(ref_data.time, ref_data.beam, label = "Reference Beam")
@@ -1066,14 +1241,17 @@ class ShotAligner:
             self.fig.canvas.draw_idle()
 
     def click_apply_beam_calibration(self, val):
+        if self.beam_calibration_applied:
+            print("Beam calibration already applied to this image.")
+            return
         correction_path = os.path.join(self.beam_ref, "correction.csv")
-        print(f"DEBUG: self.beam_ref = {self.beam_ref}")
+        
         if not self.beam_ref or not os.path.exists(self.beam_ref):
-            print(f"[ERROR] BeamRef folder is not set or does not exist: {self.beam_ref}")
+            calibration_message(self, getattr(self, "reference_status", "Save a compatible BeamRef, then reopen this draft."))
             return
         correction_path = os.path.abspath(correction_path)
         if not os.path.exists(correction_path):
-            print(f"Correction file not found: {correction_path}")
+            calibration_message(self, "BeamRef correction not saved. Open BeamRef in the group and save calibration.")
             return
         try:
             calibration = ImageCorrection(correction_path)
@@ -1084,12 +1262,39 @@ class ShotAligner:
         self.img.show_data(self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
         self.fig.canvas.draw_idle()
         self.beam_calibration_applied = True
+        self._applied_beam_signature = _file_digest(correction_path)
+        calibration_message(self, "Beam calibration applied.")
 
     def click_shear(self, val):
-        info = pd.read_csv(f"{self.shot_ref}/info.csv")
-        self.img.shear_data(angle = info["shear"].values[0])
-        self.img.show_data(self.img_ax, minmax = (self.colormap_slider.val[0], self.colormap_slider.val[1]))
-        self.fig.canvas.draw_idle()
+        if not self.beam_calibration_applied:
+            calibration_message(self, "Apply Beam Calibration before applying ShotRef shear.")
+            return
+        if not self.shot_ref:
+            calibration_message(self, getattr(self, "reference_status", "Save a compatible ShotRef, then reopen Shot."))
+            return
+        path = os.path.join(self.shot_ref, "info.csv")
+        if not os.path.isfile(path):
+            calibration_message(self, "ShotRef calibration not saved. Return to the group and save ShotRef.")
+            return
+        try:
+            info = pd.read_csv(path).iloc[0]
+            normal = lambda p: os.path.normcase(os.path.abspath(str(p)))
+            if normal(info.get("beam_ref", "")) != normal(self.beam_ref):
+                raise ValueError("ShotRef uses a different BeamRef.")
+            angle = float(info["shear"])
+            if not np.isfinite(angle):
+                raise ValueError("Invalid shear angle.")
+            if getattr(self, "shot_shear_applied", False):
+                print("ShotRef shear already applied to this image.")
+                return
+            self.img.shear_data(angle=angle)
+            self.shot_shear_applied = True
+            self._applied_shotref_signature = _file_digest(path)
+            calibration_message(self, "ShotRef shear applied.")
+            self.img.show_data(self.img_ax, minmax=(self.colormap_slider.val[0], self.colormap_slider.val[1]))
+            self.fig.canvas.draw_idle()
+        except Exception as e:
+            print(f"Cannot apply ShotRef shear: {e}")
 
     def click_center_time(self, val):
         self.img.set_time_to_zero(self.time_shift_slider.val)
@@ -1110,29 +1315,42 @@ class ShotAligner:
         self.update_breakout_time()
         self.img_ax.set_xlim(self.img.time.min(), self.img.time.max())
         self.img_ax.set_ylim(self.img.space.min(), self.img.space.max())
+        self.time_shift_slider.set_val(0)
         self.fig.canvas.draw_idle()
 
     def click_save_time_calibration(self, val):
+        if not self.beam_calibration_applied or not getattr(self, "shot_shear_applied", False):
+            calibration_message(self, "Apply Beam Calibration and Do Shear From Ref before saving.")
+            return
+        try:
+            signature = _saved_reference_signature(self, shot=True)
+        except (OSError, ValueError) as exc:
+            calibration_message(self, str(exc))
+            return False
         fiducial_lineout = self.img.take_lineout(self.fiducial_slider.val[0], self.fiducial_slider.val[1])
         fiducial_lineout = fiducial_lineout - np.median(fiducial_lineout)
-        fiducial_lineout = fiducial_lineout/fiducial_lineout.max()
+        peak = fiducial_lineout.max()
+        if not np.isfinite(peak) or peak <= 0:
+            calibration_message(self, "Invalid fiducial lineout. Check fiducial bounds before saving.")
+            return False
+        fiducial_lineout = fiducial_lineout/peak
+        if not np.all(np.isfinite(fiducial_lineout)):
+            calibration_message(self, "Invalid fiducial lineout. Check fiducial bounds before saving.")
+            return False
         df = pd.DataFrame({"time":self.img.time, "fiducial": fiducial_lineout})
         df.to_csv(f"{self.folder}/time.csv")
         info = pd.DataFrame({"beam_ref":[self.beam_ref], 
-                             "shot_ref": [self.shot_ref], 
+                             "shot_ref": [self.shot_ref],
+                             "reference_signature": [signature],
+                             "breakout_time": [float(self.breakout_time_slider.val)],
+                             "breakout_uncertainty": [float(self.breakout_uncertainty_slider.val)], 
                              "fname": [self.img.fname],
                              "sweep_speed": [self.img.sweep_speed],
                              "slit_size": [self.img.slit_size]})
         info.to_csv(f"{self.folder}/info.csv", index=False)
-
-    def click_go_to_analysis(self, event):
-        folder = self.folder
-        callback = self.go_to_analysis_callback
-        assert self.fig is not None, "Figure not initialized!"
-        plt.close(self.fig)
-        if callback and folder:
-            import threading
-            threading.Timer(0.1, lambda: callback(folder)).start()
+        self.save_progress()
+        calibration_message(self, "Calibration saved: time.csv and info.csv.")
+        return True
 
     def set_sliders(self):
         self.colormap_slider.on_changed(self.update_colormap_slider)
@@ -1147,7 +1365,6 @@ class ShotAligner:
         self.beam_calibration_button.on_clicked(self.click_apply_beam_calibration)
         self.center_time_button.on_clicked(self.click_center_time)
         self.save_time_calibration_button.on_clicked(self.click_save_time_calibration)
-        #self.edit_beamref_button.on_clicked(self.click_edit_beamref)
         # self.go_to_analysis_button.on_clicked(self.click_go_to_analysis)
 
     def get_state_dict(self):
@@ -1158,6 +1375,8 @@ class ShotAligner:
             "fiducial_slider_min": self.fiducial_slider.val[0],
             "fiducial_slider_max": self.fiducial_slider.val[1],
             "beam_ref": getattr(self, "beam_ref", ""),
+            "breakout_time": self.breakout_time_slider.val,
+            "breakout_uncertainty": self.breakout_uncertainty_slider.val,
         }
 
     def set_state_from_dict(self, state):
@@ -1165,19 +1384,33 @@ class ShotAligner:
             self.colormap_slider.set_val([float(state["colormap_slider_min"]), float(state["colormap_slider_max"])])
             self.time_shift_slider.set_val(float(state["time_shift_slider"]))
             self.fiducial_slider.set_val([float(state["fiducial_slider_min"]), float(state["fiducial_slider_max"])])
-            if "beam_ref" in state:
-                self.beam_ref = state["beam_ref"]
+            if "breakout_time" in state and pd.notna(state["breakout_time"]):
+                self.breakout_time_slider.set_val(float(state["breakout_time"]))
+            if "breakout_uncertainty" in state and pd.notna(state["breakout_uncertainty"]):
+                self.breakout_uncertainty_slider.set_val(float(state["breakout_uncertainty"]))
+            # GUI instance metadata pins the reference. An old progress CSV
+            # must not replace it (or undo a newly associated draft reference).
+            if "beam_ref" in state and not os.path.isfile(os.path.join(self.folder, "info.xlsx")):
+                saved_ref = state["beam_ref"]
+                if isinstance(saved_ref, str) and os.path.isdir(saved_ref):
+                    self.beam_ref = saved_ref
         except Exception as e:
             print(f"Error loading progress: {e}")
 
-    def click_edit_beamref(self, event):
-        self.open_beamref_interactive_plot()
 
     def save_progress(self):
         state = self.get_state_dict()
         df = pd.DataFrame([state])
         progress_path = os.path.join(self.folder, "progress.csv")
         df.to_csv(progress_path, index=False)
+
+    def save_and_exit(self):
+        self.save_progress()
+        callback = getattr(self, "return_to_group", None)
+        if callback:
+            callback()
+        else:
+            plt.close(self.fig)
 
     def load_progress(self):
         progress_path = os.path.join(self.folder, "progress.csv")
@@ -1187,6 +1420,7 @@ class ShotAligner:
                 self.set_state_from_dict(df.iloc[0].to_dict())
                 
     def show_plot(self):
+        _restore_calibrated_image(self, "shot")
         self.initialize_plot()
         if self.showing_visar == False:
             self.plot_visar()
@@ -1195,52 +1429,36 @@ class ShotAligner:
         self.set_sliders()
         self.set_buttons()
         self.load_progress()
+        if getattr(self, "_restored_calibration", False):
+            self.click_get_ref_lineout(None)
+            self.img_ax.set_xlim(self.img.time.min(), self.img.time.max())
+            self.img_ax.set_ylim(self.img.space.min(), self.img.space.max())
+        if getattr(self, "_restore_warning", ""):
+            calibration_message(self, self._restore_warning)
+        elif not getattr(self, "_restored_calibration", False) and getattr(self, "reference_status", ""):
+            calibration_message(self, self.reference_status)
         plt.show()
 
-    def open_beamref_interactive_plot(self):
-        import os
-        import pandas as pd
-    
-        info_path = os.path.join(self.folder, "info.csv")
-        if not os.path.exists(info_path):
-            print("No info file found.")
-            return
-    
-        info_df = pd.read_csv(info_path)
-        if 'beam_ref_path' not in info_df.columns:
-            print("No 'beam_ref_path' column found in info.xlsx. Please associate a BeamRef with this analysis.")
-            return
-        current_beamref = info_df.at[0, 'beam_ref_path']
-        if not os.path.exists(current_beamref):
-            print(f"BeamRef folder {current_beamref} does not exist.")
-            return
-    
-        real_data_csv = "data/real_info.csv" #adjust later...
-        try:
-            fname, sweep_speed, slit_size = get_beamref_params(current_beamref, real_data_csv)
-        except Exception as e:
-            print(f"Error getting BeamRef parameters: {e}")
-            return
-        print("Launching BeamAligner interactive plot process...")
 
-        launch_beamref_plot(fname, current_beamref, sweep_speed, slit_size)
-        
     def click_go_to_analysis(self, event):
         folder = self.folder
         callback = self.go_to_analysis_callback
-        assert self.fig is not None, "Figure not initialized!"
-        plt.close(self.fig)
-        if callback and folder:
-            import threading
-            threading.Timer(0.1, lambda: callback(folder)).start()
+        if not self.beam_ref or not self.shot_ref:
+            calibration_message(self, "BeamRef and ShotRef must be assigned first.")
+            return
+
+        if callback and folder and self.click_save_time_calibration(event):
+            callback(folder)
+
 
 class AnalysisPlot:
     """
     Class for performing the actual analysis once everything has been calibrated
     """
     def __init__(self, shot_folder, apply_beam_correction:bool = True):
-        self.shot_folder = shot_folder
+        self.shot_folder = os.fspath(shot_folder)
         self.open_shot(apply_beam_correction)
+        self._input_fingerprint = self._calibration_fingerprint()
         self.showing_visar = False
         self.showing_phase_region = False
         self.has_fft_lineout = False
@@ -1252,6 +1470,7 @@ class AnalysisPlot:
         self.median_y = np.nan
         self.normalized = False
         self.phase_zeroed = False
+        self.vpf_applied = False
 
     def open_shot(self, apply_beam_correction:bool=True):
         if not os.path.exists(self.shot_folder):
@@ -1265,6 +1484,7 @@ class AnalysisPlot:
         if not self.ref_folder or str(self.ref_folder).lower() in ['nan', '', 'none']:
             raise Exception("ShotRef folder not set for this analysis. Please ensure the reference is selected and available.")
         self.beam_folder = self.info["beam_ref"].values[0]
+        _check_saved_references(self.shot_folder, self.beam_folder, self.ref_folder)
         fname = self.info["fname"].values[0]
         self.sweep_speed = self.info["sweep_speed"].values[0]
         self.slit_size = self.info["slit_size"].values[0]
@@ -1279,7 +1499,7 @@ class AnalysisPlot:
         self.img.align_time(self.time.time)
         
     def initialize_plot(self):
-        self.name = f"{self.img.fname.split('/')[-1].lower().replace('.tif', '')}"
+        self.name = os.path.splitext(os.path.basename(self.img.fname))[0]
         gs = GridSpec(3, 2, width_ratios = [1, 1], height_ratios = [5, 2, 2])
         self.fig = plt.figure(figsize = (8, 8))
 
@@ -1321,8 +1541,11 @@ class AnalysisPlot:
         self.get_phase_button = Button(self.get_phase_button_ax, "Get Phase")
         self.zero_phase_button_ax = self.fig.add_axes([0.55, 0.37, 0.1, 0.05])
         self.zero_phase_button = Button(self.zero_phase_button_ax, "Zero Phase")
-        self.save_phase_button_ax = self.fig.add_axes([0.55, 0.31, 0.1, 0.05])
-        self.save_phase_button = Button(self.save_phase_button_ax, "Save", color = "salmon")
+        self.save_exit_ax = self.fig.add_axes([0.55, 0.31, 0.1, 0.05])
+        self.save_exit_button = Button(self.save_exit_ax, "Save & Exit", color="salmon")
+        self.save_exit_button.label.set_fontsize(9)
+        self.view_filtered_ax = self.fig.add_axes([0.34, 0.255, 0.14, 0.03])
+        self.view_filtered_button = Button(self.view_filtered_ax, "View Filtered")
 
         #velocity slider
         self.velo_slider_ax = self.fig.add_axes([0.62, 0.27, 0.25, 0.03])
@@ -1427,12 +1650,18 @@ class AnalysisPlot:
             self.max_phase_lineout[0].set_ydata([self.velo_slider.val[1], self.velo_slider.val[1]])
             min_loc = int((self.velo_slider.val[0] - self.y_slider.val[0])/self.img.space_per_pixel)
             max_loc = int((self.velo_slider.val[1] - self.y_slider.val[0])/self.img.space_per_pixel)
+            if max_loc<=min_loc:return
             self.velocity = self.phase[min_loc:max_loc, :].mean(axis = 0)
+            self.vpf_applied=False
             self.velocity_lineout_ax.set_ylim(self.velocity.min(), self.velocity.max())
             self.velo[0].set_ydata(self.velocity)
             self.velocity_lineout_ax.set_ylim(self.velocity.min(), self.velocity.max())
 
     def click_fft_button(self, val):
+        self.transformed=False;self.has_phase=False
+        self.gauss_applied=self.median_applied=self.normalized=self.phase_zeroed=self.vpf_applied=False
+        self.phase_ax.clear();self.phase_ax.set_title('Phase')
+        self.velocity_lineout_ax.clear();self.velocity_lineout_ax.set_title('Velocity')
         #get the fft from the reference region
         ref_lineout = self.img.take_vert_lineout(self.ref_slider.val[0], self.ref_slider.val[1], self.y_slider.val[0], self.y_slider.val[1])
         self.ref_lineout = ref_lineout
@@ -1453,15 +1682,19 @@ class AnalysisPlot:
             self.fft[0].set_data(freq[:len(ref_lineout)//2], fft_data[0:len(ref_lineout)//2])
             self.fourier_min[0].set_xdata([self.fft_slider.val[0], self.fft_slider.val[0]])
             self.fourier_min[0].set_ydata([fft_data.min(), fft_data.max()])
-            self.fourier_max[0].set_xdata([self.fft_slider.val[0], self.fft_slider.val[0]])
+            self.fourier_max[0].set_xdata([self.fft_slider.val[1], self.fft_slider.val[1]])
             self.fourier_max[0].set_ydata([fft_data.min(), fft_data.max()])
         self.fig.canvas.draw_idle()
         self.has_fft_lineout = True
+        self._fft_region = self._region_signature()
 
     def click_filter_button(self, val):
         """
         Get the fourier transform for the VISAR data
         """
+        if not self.has_fft_lineout or getattr(self, '_fft_region', None) != self._region_signature():
+            calibration_message(self, 'Run Get FFT for the current region before filtering.')
+            return
         #fourier_filter = np.multiply((self.freq < self.fft_slider.val[1]), (self.freq > self.fft_slider.val[0]))
         min_space = int((self.y_slider.val[0] - self.img.space.min())/self.img.space_per_pixel)
         max_space = int((self.y_slider.val[1] - self.img.space.min())/self.img.space_per_pixel)
@@ -1504,21 +1737,32 @@ class AnalysisPlot:
         #self.phase = np.unwrap(np.angle(fft2), axis=0)/(2*np.pi)
         self.original_phase = self.phase
         print(self.phase.shape, fourier_filtered.shape)
+        self.filtered_preview = fourier_filtered.copy()
+        self._filter_region = self._region_signature()
+        self._filter_band = tuple(map(float,self.fft_slider.val))
+        self.transformed = True
+        self.has_phase = False
+        self.gauss_applied = self.median_applied = self.normalized = self.phase_zeroed = self.vpf_applied = False
+        self.phase_ax.clear(); self.phase_ax.set_title("Phase")
+        self.velocity_lineout_ax.clear(); self.velocity_lineout_ax.set_title("Velocity")
+        self.view_filtered(None)
+
+    def view_filtered(self, event):
+        if not getattr(self, 'transformed', False) or not hasattr(self, 'filtered_preview'):
+            calibration_message(self, 'Run Filter first.'); return
+        if getattr(self, '_filter_region', None) != self._region_signature():
+            calibration_message(self, 'The region changed; run Get FFT and Filter again.'); return
+        fourier_filtered = self.filtered_preview
         fig = plt.figure()
-        ax = fig.add_subplot(1, 2, 1)
-        ax2 = fig.add_subplot(1, 2, 2)
-        ax.set_title("Fourier Filtered")
-        ax2.set_title("Reference Lineout")
-        X, Y = np.meshgrid(np.linspace(self.x_slider.val[0], self.x_slider.val[1], fourier_filtered.shape[1] + 1), np.linspace(self.y_slider.val[0], self.y_slider.val[1], fourier_filtered.shape[0] + 1))
-        #print(np.shape(X))
-        #print(np.shape(Y))
-        #print(np.shape(fourier_filtered))
-        #print(fourier_filtered.min(), fourier_filtered.max())
-        heat_min = 0.01 if fourier_filtered.min() <= 0 else fourier_filtered.min()
+        ax = fig.add_subplot(1, 2, 1); ax2 = fig.add_subplot(1, 2, 2)
+        ax.set_title("Fourier Filtered"); ax2.set_title("Reference Lineout")
+        X, Y = np.meshgrid(np.linspace(self.x_slider.val[0], self.x_slider.val[1], fourier_filtered.shape[1]+1), np.linspace(self.y_slider.val[0], self.y_slider.val[1], fourier_filtered.shape[0]+1))
         ax.pcolormesh(X, Y, fourier_filtered, cmap='magma')
         ax2.plot(np.linspace(self.y_slider.val[0], self.y_slider.val[1], len(self.ref_lineout)), self.ref_lineout)
-        self.transformed = True
-        plt.show()
+        fig.show()
+
+    def _region_signature(self):
+        return tuple(float(v) for slider in (self.x_slider,self.y_slider,self.ref_slider) for v in slider.val)
 
     def initialize_velo_plot(self):
         """
@@ -1543,6 +1787,9 @@ class AnalysisPlot:
         """
         Gets phase from transformed data
         """
+        if not self.transformed or self._filter_region != self._region_signature() or self._filter_band != tuple(map(float,self.fft_slider.val)):
+            calibration_message(self, 'Run Get FFT and Filter for the current bounds before Get Phase.')
+            return
         self.phase_ax.clear()
         self.phase_ax.set_title("Phase")
         self.velocity_lineout_ax.clear()
@@ -1556,7 +1803,7 @@ class AnalysisPlot:
         self.fig.canvas.draw_idle()
 
     def click_gaussian_filter(self, val):
-        if self.transformed == True:
+        if self.has_phase == True:
             self.phase = ndimage.gaussian_filter(self.phase, sigma = 2)
             self.phase_ax.clear()
             self.phase_ax.set_title("Phase")
@@ -1574,7 +1821,7 @@ class AnalysisPlot:
             self.fig.canvas.draw_idle()
 
     def click_median_filter(self, val):
-        if self.transformed == True:
+        if self.has_phase == True:
             self.phase = ndimage.median_filter(self.phase, size = (int(self.median_x_entry.text), int(self.median_y_entry.text)))
             self.phase_ax.clear()
             self.phase_ax.set_title("Phase")
@@ -1594,10 +1841,13 @@ class AnalysisPlot:
             self.fig.canvas.draw_idle()
 
     def click_zero_phase(self, val):
-        if self.transformed == True:
+        if self.has_phase == True:
             minval = int((self.ref_slider.val[0] - self.x_slider.val[0])/self.img.time_resolution)
             maxval = int((self.ref_slider.val[1] - self.x_slider.val[0])/self.img.time_resolution)
-            self.zero_phase = self.velocity[minval:maxval].mean()
+            region=self.velocity[max(0,minval):min(len(self.velocity),maxval)]
+            if region.size==0 or not np.all(np.isfinite(region)):
+                calibration_message(self,'Select a nonempty finite zero-phase reference region.');return
+            self.zero_phase = region.mean()
             self.phase -= self.zero_phase
             self.phase_ax.clear()
             self.phase_ax.set_title("Phase")
@@ -1611,6 +1861,7 @@ class AnalysisPlot:
             self.max_phase_lineout = self.phase_ax.plot([self.x_slider.val[0], self.x_slider.val[1]], [self.velo_slider.val[1], self.velo_slider.val[1]], color = "red")
             print("Phase zeroed")
             self.phase_zeroed = True
+            self.vpf_applied = False
             self.velocity_lineout_ax.set_ylim(self.velocity.min(), self.velocity.max())
             self.fig.canvas.draw_idle()
 
@@ -1618,7 +1869,7 @@ class AnalysisPlot:
         """
         Apply vpf correction upon click
         """
-        if self.vpf_applied == False:
+        if self.has_phase and self.vpf_applied == False:
             self.velocity = self.velocity * float(self.vpf_box.text)
             #self.velocity = (self.phase.mean(axis=0) / (2 * np.pi)) * self.vpf
         self.velo[0].set_ydata(self.velocity)
@@ -1626,7 +1877,116 @@ class AnalysisPlot:
         self.fig.canvas.draw_idle()
         self.vpf_applied = True
 
+    def _calibration_fingerprint(self):
+        # Reject snapshots if any calibrated input was changed. Stream hashes to avoid loading TIFFs into memory.
+        paths = [self.shot_folder+'/info.csv', self.shot_folder+'/time.csv',
+                 str(self.ref_folder)+'/info.csv', str(self.beam_folder)+'/correction.csv',
+                 str(self.img.fname), str(self.ref_info['fname'].iloc[0])]
+        fingerprints=[]
+        for path in paths:
+            h=hashlib.sha256()
+            with open(path,'rb') as f:
+                for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+            fingerprints.append(h.hexdigest())
+        return fingerprints
+
+    def save_analysis_state(self):
+        if self.has_fft_lineout and getattr(self,'_fft_region',None)!=self._region_signature():
+            raise ValueError('Region changed since Get FFT. Run Get FFT again before saving.')
+        if self.transformed and (getattr(self,'_filter_region',None)!=self._region_signature() or getattr(self,'_filter_band',None)!=tuple(map(float,self.fft_slider.val))):
+            raise ValueError('Region or frequency band changed since Filter. Run Filter again before saving.')
+        if self._calibration_fingerprint()!=self._input_fingerprint:
+            raise ValueError('Calibration inputs changed while this analysis was open. Reopen before saving.')
+        if self.has_phase and not np.isfinite(float(self.vpf_box.text)):
+            raise ValueError('VPF must be numeric and finite.')
+        flags={k:bool(getattr(self,k,False)) for k in ('has_fft_lineout','transformed','has_phase','gauss_applied','median_applied','normalized','phase_zeroed','vpf_applied')}
+        state={'schema':1,'fingerprint':self._input_fingerprint,'flags':flags,
+               'sliders':{k:list(map(float,getattr(self,k).val)) for k in ('x_slider','y_slider','ref_slider','fft_slider','velo_slider')},
+               'texts':{k:getattr(self,k).text for k in ('median_x_entry','median_y_entry','vpf_box')},
+               'median_x':str(self.median_x),'median_y':str(self.median_y),
+               'fft_limits':list(map(float,self.fourier_lineout_ax.get_xlim()))}
+        arrays={}
+        if flags['has_fft_lineout']:
+            for key in ('ref_lineout','ref_fft','initial_phase','freq'):arrays[key]=np.asarray(getattr(self,key))
+        if flags['transformed']:
+            for key in ('phase','original_phase','filtered_preview'):arrays[key]=np.asarray(getattr(self,key))
+        if flags['has_phase']:arrays['velocity']=np.asarray(self.velocity)
+        if hasattr(self,'zero_phase'):arrays['zero_phase']=np.asarray(self.zero_phase)
+        # Write atomically; never pickle arbitrary objects.
+        fd,tmp=tempfile.mkstemp(suffix='.npz',dir=self.shot_folder);os.close(fd)
+        try:
+            np.savez_compressed(tmp,metadata=np.asarray(json.dumps(state)),**arrays)
+            os.replace(tmp,os.path.join(self.shot_folder,'analysis_state.npz'))
+        finally:
+            if os.path.exists(tmp):os.remove(tmp)
+
+    def restore_analysis_state(self):
+        path=os.path.join(self.shot_folder,'analysis_state.npz')
+        if not os.path.isfile(path):return
+        try:
+            with np.load(path,allow_pickle=False) as data:
+                state=json.loads(str(data['metadata'].item()))
+                if state['schema']!=1 or state['fingerprint']!=self._calibration_fingerprint():
+                    calibration_message(self,'Saved analysis is from different calibration inputs. Recalculate before saving.');return
+                flags=state['flags']; sliders=state['sliders']
+                arrays={k:data[k].copy() for k in data.files if k!='metadata'}
+            needed=(['ref_lineout','ref_fft','initial_phase','freq'] if flags['has_fft_lineout'] else [])+(['phase','original_phase','filtered_preview'] if flags['transformed'] else [])+(['velocity'] if flags['has_phase'] else [])
+            if not all(k in arrays for k in needed):raise ValueError('Incomplete snapshot')
+            if flags['has_phase'] and (arrays['phase'].ndim!=2 or arrays['velocity'].shape!=(arrays['phase'].shape[1],)):raise ValueError('Saved phase and velocity dimensions do not match')
+            for k in ('x_slider','y_slider','ref_slider'):
+                getattr(self,k).set_val(sliders[k])
+            self.update_x_slider(self.x_slider.val);self.update_y_slider(self.y_slider.val);self.update_ref_slider(self.ref_slider.val)
+            # update_x_slider may have adjusted reference limits; restore exact bounds afterwards.
+            self.ref_slider.set_val(sliders['ref_slider']);self.update_ref_slider(self.ref_slider.val)
+            for k,v in state['texts'].items():getattr(self,k).set_val(v)
+            for k,v in flags.items():setattr(self,k,v)
+            for k,v in arrays.items():setattr(self,k,v)
+            self.median_x=state['median_x'];self.median_y=state['median_y']
+            if self.has_fft_lineout:
+                n=len(self.ref_lineout)//2
+                self.fft=self.fourier_lineout_ax.plot(self.freq[:n],self.ref_fft[:n])
+                self.fourier_lineout_ax.set_xlim(*state['fft_limits'])
+                lo,hi=state['fft_limits'];self.fft_slider.valmin=lo;self.fft_slider.valmax=hi
+                self.fft_slider_ax.set_xlim(lo,hi)
+                self.fft_slider.set_val(sliders['fft_slider'])
+                self.fourier_min=self.fourier_lineout_ax.plot([self.fft_slider.val[0]]*2,[self.ref_fft.min(),self.ref_fft.max()],color='red')
+                self.fourier_max=self.fourier_lineout_ax.plot([self.fft_slider.val[1]]*2,[self.ref_fft.min(),self.ref_fft.max()],color='red')
+                self._fft_region=self._region_signature()
+            else:self.fft_slider.set_val(sliders['fft_slider'])
+            if self.transformed:
+                self._filter_region=self._region_signature();self._filter_band=tuple(map(float,self.fft_slider.val))
+            if self.has_phase:
+                self.velo_slider.valmin,self.velo_slider.valmax=self.y_slider.val
+                self.velo_slider_ax.set_xlim(*self.y_slider.val)
+                self.velo_slider.set_val(sliders['velo_slider'])
+                X,Y=np.meshgrid(np.linspace(*self.x_slider.val,self.phase.shape[1]+1),np.linspace(*self.y_slider.val,self.phase.shape[0]+1))
+                self.phase_ax.pcolormesh(X,Y,self.phase,cmap='viridis')
+                self.min_phase_lineout=self.phase_ax.plot(list(self.x_slider.val),[self.velo_slider.val[0]]*2,color='red')
+                self.max_phase_lineout=self.phase_ax.plot(list(self.x_slider.val),[self.velo_slider.val[1]]*2,color='red')
+                self.velo=self.velocity_lineout_ax.plot(np.linspace(*self.x_slider.val,self.phase.shape[1]),self.velocity)
+        except Exception as exc:
+            calibration_message(self,f'Cannot restore analysis progress: {exc}. Reopen after checking the snapshot.')
+
     def click_save(self, val):
+        try:
+            self.save_analysis_state()
+            if self.has_phase:
+                self._export_analysis()
+            message = getattr(self, "_calibration_message", None)
+            if message is not None:
+                message.set_text("")
+            self.fig.savefig(os.path.join(self.shot_folder, "analysis_preview.png"), dpi=160)
+            calibration_message(self,'Analysis progress saved. Reopen Analysis to resume.' if self.has_phase else 'Draft saved. Any earlier velocity CSV remains unchanged.')
+            return True
+        except Exception as exc:
+            calibration_message(self,f'Cannot save analysis progress: {exc}');return False
+
+    def save_and_exit(self, event):
+        if self.click_save(event):
+            if hasattr(self,'return_to_group'):self.return_to_group()
+            else:plt.close(self.fig)
+
+    def _export_analysis(self):
         """
         procedure to execute when clicking save in the analysis plot
         """
@@ -1666,10 +2026,13 @@ class AnalysisPlot:
         params_df = pd.DataFrame(save)
         params_df.to_csv(f"{self.shot_folder}/analysis_params.csv")
 
+
     def click_ref_norm(self, val):
         """
         normalize to reference
         """
+        if not self.has_phase:
+            calibration_message(self, "Get Phase before normalization."); return
         #get ref image
         self.ref_img = VISARImage(self.ref_info["fname"].values[0], sweep_speed = self.sweep_speed, slit_size = self.slit_size)
 
@@ -1703,6 +2066,7 @@ class AnalysisPlot:
         self.max_phase_lineout = self.phase_ax.plot([self.x_slider.val[0], self.x_slider.val[1]], [self.velo_slider.val[1], self.velo_slider.val[1]], color = "red")
         self.fig.canvas.draw_idle()
         self.normalized = True
+        self.vpf_applied = False
 
     def set_sliders(self):
         self.x_slider.on_changed(self.update_x_slider)
@@ -1720,7 +2084,8 @@ class AnalysisPlot:
         self.zero_phase_button.on_clicked(self.click_zero_phase)
         self.vpf_button.on_clicked(self.click_vpf)
         self.ref_norm_button.on_clicked(self.click_ref_norm)
-        self.save_phase_button.on_clicked(self.click_save)
+        self.save_exit_button.on_clicked(self.save_and_exit)
+        self.view_filtered_button.on_clicked(self.view_filtered)
 
     def show_plot(self):
         self.initialize_plot()
@@ -1728,6 +2093,7 @@ class AnalysisPlot:
             self.show_visar()
         if self.showing_phase_region == False:
             self.show_phase_region()
+        self.restore_analysis_state()
         self.set_sliders()
         self.set_buttons()
         self.fourier_lineout_ax.callbacks.connect("xlim_changed", self.fft_plot_zoom_update)
