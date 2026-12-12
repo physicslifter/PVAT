@@ -11,21 +11,22 @@ from datetime import datetime
 import re
 import numpy as np
 
-#create Analysis Folder
-if not os.path.exists("Analysis"):
-    os.mkdir("Analysis")
 
-# JLF shot CSV reorganized
+# Paths -- data folder path e.g. "JLF_2025" data folder with subfolder "VISAR1"
+data_dir = input("Enter the experimental data folder path: ").strip().strip('"')
+data_dir = os.path.abspath(os.path.expanduser(data_dir))
 
-#Paths
-#if path is in your real data folder
-shot_log_path = "JLF 2025 shot log.xlsx" 
-real_info_path = "real_info.csv"
+shot_log_path = os.path.join(data_dir, "JLF 2025 shot log.xlsx")
+real_info_path = os.path.join(data_dir, "real_info.csv")
+analysis_dir = os.path.join(data_dir, "Analysis")
+synthetic_dir = os.path.join(data_dir, "SyntheticData")
 
-#if path is in general folder with subfolders real data, synthetic data, analysis (see folders variable to comment out too)
-#data_dir = "data"
-#shot_log_path = os.path.join(data_dir, "JLF 2025 shot log.xlsx")
-#real_info_path = os.path.join(data_dir, "real_info.csv")
+if not os.path.isfile(shot_log_path):
+    raise FileNotFoundError(f"Shot log not found: {shot_log_path}")
+    
+# Create folders if they do not exist
+os.makedirs(analysis_dir, exist_ok=True)
+os.makedirs(synthetic_dir, exist_ok=True)
 
 df = pd.read_excel(shot_log_path, dtype=str, header=[0,1])
 
@@ -149,8 +150,7 @@ def parse_filename(fname, folder):
     datesimple = mmdd_to_datestr(mmdd)
     return datesimple, shot, visar
 
-folders = ["../JLF_2025/VISAR1", "../JLF_2025/VISAR2"]
-#folders = [os.path.join(data_dir, "VISAR1"), os.path.join(data_dir, "VISAR2")]
+folders = [os.path.join(data_dir, "VISAR1"), os.path.join(data_dir, "VISAR2")]
 
 all_files = []
 for folder in folders:
@@ -169,7 +169,7 @@ if 'filename' not in real_df.columns:
     real_df['filename'] = None
 
 for folder, fname in all_files:
-    full_path = fname
+    full_path = os.path.join(folder, fname)
     filename_no_ext = os.path.splitext(fname)[0]
     datesimple, shot, visar = parse_filename(fname, folder)
     matched = False
@@ -254,3 +254,12 @@ def construct_name(row):
 real_df['Name'] = real_df.apply(construct_name, axis=1)
 
 real_df.to_csv(real_info_path, index=False)
+
+# Save the selected data directory for future use
+pvat_dir = os.path.dirname(os.path.abspath(__file__))
+
+with open(os.path.join(pvat_dir, "data_dir.txt"), "w") as f:
+    f.write(data_dir)
+
+print("Setup completed successfully.")
+print(f"Data directory: {data_dir}")
