@@ -19,7 +19,7 @@ from matplotlib import ticker as mticker
 
 INFO_COLS = [
     "Name", "Shot no.", "Visar", "Type", "Filename", "Filepath", "DataSource", "sweep_speed", 
-    "slit_size", "etalon", "beam_ref_path", "Analysis_Path", "Date_Analyzed", "Notes"
+    "slit_size", "etalon", "beam_ref_path", "shot_ref_path", "Analysis_Path", "Date_Analyzed", "Notes"
 ]
 
 def ensure_info_xlsx(path):
@@ -440,7 +440,7 @@ class AnalysisManager:
             "Type": file_type,
             "Filename": base_noext,
             "Filepath": safe_str(row.get("filepath", tif_file)),
-            "sweep_speed": safe_float(row.get("sweep_time", ""), default=20),
+            "sweep_speed": safe_float(row.get("sweep_time", row.get("sweep_speed", "")), default=20),
             "slit_size": safe_float(row.get("slit_size", ""), default=500),
             "etalon": safe_str(row.get("etalon", "")),
         }
@@ -448,7 +448,7 @@ class AnalysisManager:
         info_row["DataSource"] = "Synthetic Data" if "synthetic" in csv_path.lower() else "Real Data"
         return info_row
 
-    def save_analysis_instance(self, data_type, base_name, info_row, notes=""):
+    def save_analysis_instance(self, data_type, base_name, info_row, notes="", allow_missing_refs=False):
         """
         Create a new versioned analysis instance and update all info files.
         Returns the instance folder path.
@@ -466,7 +466,7 @@ class AnalysisManager:
         row = {k: str(v) for k, v in info_row.items()}
 
         if str(data_type).lower() in ["shot", "shotref"]:
-            if "beam_ref_path" not in row or not row["beam_ref_path"]:
+            if not allow_missing_refs and ("beam_ref_path" not in row or not row["beam_ref_path"]):
                 raise ValueError("beam_ref must be set for Shot/ShotRef analyses.")
         elif str(data_type).lower() == "beamref":
             row["beam_ref_path"] = ""  #maybe add the delete column here...
